@@ -26,6 +26,7 @@ The simulated target is located at a configurable distance. The expected round-t
 $$
 t = \frac{2R}{c}
 $$
+
 where:
 
 - $t$ is the round-trip time of flight (seconds)
