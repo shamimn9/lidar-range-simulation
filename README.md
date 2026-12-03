@@ -23,15 +23,14 @@ The simulations explore:
 
 The simulated target is located at a configurable distance. The expected round-trip time of flight is calculated using:
 
-\[
+$$
 t = \frac{2R}{c}
-\]
-
+$$
 where:
 
-- \(t\) is the round-trip time of flight
-- \(R\) is the target distance
-- \(c\) is the speed of light
+- $t$ is the round-trip time of flight (seconds)
+- $R$ is the target distance (metres)
+- $c$ is the speed of light (approximately 299,792,458 m/s)
 
 Signal photon arrival times are modelled using a Gaussian temporal distribution. Background photons are generated using a Poisson process.
 
