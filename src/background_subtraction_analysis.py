@@ -1,18 +1,32 @@
+from pathlib import Path
 
 import numpy as np
 import matplotlib.pyplot as plt
 
+
 # ============================================================
-# 1. SIMULATION PARAMETERS
+# 1. PROJECT PATHS
 # ============================================================
 
-C = 299792458
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+RESULTS_DIR = PROJECT_ROOT / "results"
 
-TRUE_DISTANCE = 100.0
+# Create results folder automatically if it does not exist
+RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+# ============================================================
+# 2. SIMULATION PARAMETERS
+# ============================================================
+
+C = 299792458  # Speed of light (m/s)
+
+TRUE_DISTANCE = 100.0  # Target distance (m)
 TRUE_TIME_NS = (2 * TRUE_DISTANCE / C) * 1e9
 
-SIGNAL_LEVEL = 5.0
+SIGNAL_LEVEL = 5.0  # Expected signal photons per laser shot
 
+# Background photon rates per ns per laser shot
 BACKGROUND_RATES = [
     0.001,
     0.01,
@@ -28,6 +42,7 @@ N_REPEATS = 100
 PULSE_FWHM_NS = 1.0
 SIGMA_NS = PULSE_FWHM_NS / 2.355
 
+# Detection time gate
 GATE_START_NS = TRUE_TIME_NS - 5 * SIGMA_NS
 GATE_END_NS = TRUE_TIME_NS + 5 * SIGMA_NS
 
@@ -43,14 +58,35 @@ BIN_CENTRES = (
     BIN_EDGES[:-1] + BIN_EDGES[1:]
 ) / 2
 
+# Fixed seed makes the simulation reproducible
 rng = np.random.default_rng(seed=42)
 
 
 # ============================================================
-# 2. GENERATE EXPECTED SIGNAL AND BACKGROUND RATES
+# 3. GENERATE EXPECTED SIGNAL AND BACKGROUND RATES
 # ============================================================
 
 def calculate_bin_rates(background_rate):
+    """
+    Calculate the expected signal and background photon rates
+    in each time bin, per laser shot.
+
+    Parameters
+    ----------
+    background_rate : float
+        Background photon rate per ns per laser shot.
+
+    Returns
+    -------
+    signal_rates : ndarray
+        Expected signal photons per shot in each bin.
+
+    background_rates : ndarray
+        Expected background photons per shot in each bin.
+
+    total_rates : ndarray
+        Combined signal and background photon rates.
+    """
 
     gaussian_pdf = (
         np.exp(
@@ -66,7 +102,8 @@ def calculate_bin_rates(background_rate):
     )
 
     background_rates = (
-        background_rate * BIN_WIDTH_NS
+        background_rate
+        * BIN_WIDTH_NS
         * np.ones(len(BIN_CENTRES))
     )
 
@@ -76,42 +113,67 @@ def calculate_bin_rates(background_rate):
 
 
 # ============================================================
-# 3. GENERATE MULTI-HIT AND SINGLE-HIT DATA
+# 4. GENERATE MULTI-HIT AND SINGLE-HIT DATA
 # ============================================================
 
 def generate_histograms(background_rate):
+    """
+    Generate simulated multi-hit and single-hit photon histograms.
 
-    signal_rates, background_rates, total_rates = (
-        calculate_bin_rates(background_rate)
-    )
+    Multi-hit:
+        All detected photons are recorded.
 
-    # Ideal multi-hit detector records all photons
+    Single-hit:
+        Only the first photon detected in each laser shot is recorded.
+    """
+
+    (
+        signal_rates,
+        background_rates,
+        total_rates
+    ) = calculate_bin_rates(background_rate)
+
+    # --------------------------------------------------------
+    # Ideal multi-hit detector
+    # --------------------------------------------------------
+
+    # Independent Poisson photon counts in each time bin
     multi_histogram = rng.poisson(
         N_SHOTS * total_rates
     )
 
-    # Single-hit detector records only the first photon
+    # --------------------------------------------------------
+    # Single-hit detector
+    # --------------------------------------------------------
+
+    # Probability that no photon was detected before each bin
     cumulative_before = np.concatenate([
         [0.0],
         np.cumsum(total_rates)[:-1]
     ])
 
+    # Probability that the first photon arrives in each bin
     first_photon_probabilities = (
         np.exp(-cumulative_before)
         * (1 - np.exp(-total_rates))
     )
 
+    # Probability that no photon arrives during the gate
     no_detection_probability = np.exp(
         -np.sum(total_rates)
     )
 
+    # Include the no-detection outcome
     probabilities = np.append(
         first_photon_probabilities,
         no_detection_probability
     )
 
+    # Normalize probabilities to avoid numerical rounding errors
     probabilities /= np.sum(probabilities)
 
+    # Each laser shot produces one outcome:
+    # first photon in a bin, or no detection
     outcomes = rng.multinomial(
         N_SHOTS,
         probabilities
@@ -127,10 +189,18 @@ def generate_histograms(background_rate):
 
 
 # ============================================================
-# 4. PILE-UP CORRECTION
+# 5. PILE-UP CORRECTION
 # ============================================================
 
 def correct_pileup(observed_histogram):
+    """
+    Correct a single-hit histogram using the first-photon
+    probability model.
+
+    The correction estimates the incident photon rate in each
+    bin from the fraction of laser shots still available when
+    that bin is reached.
+    """
 
     corrected_histogram = np.zeros(
         len(observed_histogram),
@@ -156,6 +226,7 @@ def correct_pileup(observed_histogram):
             1 - 1e-12
         )
 
+        # Recover the incident Poisson mean for this bin
         corrected_histogram[i] = (
             -N_SHOTS * np.log(1 - probability)
         )
@@ -166,25 +237,31 @@ def correct_pileup(observed_histogram):
 
 
 # ============================================================
-# 5. BACKGROUND SUBTRACTION
+# 6. BACKGROUND SUBTRACTION
 # ============================================================
 
 def subtract_background(
     corrected_histogram,
     background_rates
 ):
+    """
+    Subtract the expected background contribution.
 
-    # Expected background photon counts over all laser shots
+    IMPORTANT:
+    This simulation uses the exact background rate supplied
+    to the simulation. It therefore represents an ideal
+    known-background reference case.
+    """
+
     expected_background = (
         N_SHOTS * background_rates
     )
 
-    # Subtract background from the corrected histogram
     signal_estimate = (
         corrected_histogram - expected_background
     )
 
-    # Negative photon estimates are physically invalid
+    # Negative photon estimates are clipped to zero
     signal_estimate = np.maximum(
         signal_estimate,
         0
@@ -194,10 +271,14 @@ def subtract_background(
 
 
 # ============================================================
-# 6. RANGE ESTIMATION
+# 7. RANGE ESTIMATION
 # ============================================================
 
 def estimate_range(histogram):
+    """
+    Estimate target distance using the photon-weighted
+    mean arrival time (centroid).
+    """
 
     total_counts = np.sum(histogram)
 
@@ -217,7 +298,7 @@ def estimate_range(histogram):
 
 
 # ============================================================
-# 7. MONTE CARLO ANALYSIS
+# 8. MONTE CARLO ANALYSIS
 # ============================================================
 
 methods = [
@@ -232,25 +313,31 @@ results = {
     method: {
         "bias": [],
         "std": [],
-        "rmse": []
+        "rmse": [],
+        "valid_trials": []
     }
     for method in methods
 }
 
 
 print("\nStarting background subtraction experiment...")
+print("-" * 60)
 
-print(f"Target distance: {TRUE_DISTANCE} m")
-print(f"Signal level: {SIGNAL_LEVEL} photons/shot")
+print(f"Target distance: {TRUE_DISTANCE:.2f} m")
+print(f"Target round-trip time: {TRUE_TIME_NS:.4f} ns")
+print(f"Signal level: {SIGNAL_LEVEL:.2f} photons/shot")
 print(f"Laser shots per experiment: {N_SHOTS}")
 print(f"Independent experiments: {N_REPEATS}")
+print(f"Time-bin width: {BIN_WIDTH_NS:.3f} ns")
+
+print("-" * 60)
 
 
 for background_rate in BACKGROUND_RATES:
 
     print(
         f"\nTesting background rate: "
-        f"{background_rate} photons/ns"
+        f"{background_rate} photons/ns/shot"
     )
 
     errors = {
@@ -266,18 +353,27 @@ for background_rate in BACKGROUND_RATES:
             background_rates
         ) = generate_histograms(background_rate)
 
-        # Pile-up correction
+        # ----------------------------------------------------
+        # Apply pile-up correction
+        # ----------------------------------------------------
+
         corrected_hist = correct_pileup(
             single_hist
         )
 
-        # Background subtraction after pile-up correction
+        # ----------------------------------------------------
+        # Subtract known background after pile-up correction
+        # ----------------------------------------------------
+
         corrected_bg_subtracted = subtract_background(
             corrected_hist,
             background_rates
         )
 
-        # Background subtraction from ideal multi-hit data
+        # ----------------------------------------------------
+        # Subtract known background from multi-hit data
+        # ----------------------------------------------------
+
         expected_background = (
             N_SHOTS * background_rates
         )
@@ -287,9 +383,13 @@ for background_rate in BACKGROUND_RATES:
             0
         )
 
-        # Estimate range for all methods
+        # ----------------------------------------------------
+        # Estimate range using all five methods
+        # ----------------------------------------------------
+
         estimates = {
-            "Ideal multi-hit": estimate_range(multi_hist),
+            "Ideal multi-hit":
+                estimate_range(multi_hist),
 
             "Ideal multi-hit corrected":
                 estimate_range(multi_bg_subtracted),
@@ -304,6 +404,7 @@ for background_rate in BACKGROUND_RATES:
                 estimate_range(corrected_bg_subtracted)
         }
 
+        # Store valid range estimation errors
         for method, estimate in estimates.items():
 
             if np.isfinite(estimate):
@@ -312,22 +413,42 @@ for background_rate in BACKGROUND_RATES:
                     estimate - TRUE_DISTANCE
                 )
 
+    # --------------------------------------------------------
     # Calculate statistical performance
+    # --------------------------------------------------------
+
     for method in methods:
 
-        error_array = np.array(errors[method])
-
-        bias = np.mean(error_array)
-
-        std = (
-            np.std(error_array, ddof=1)
-            if len(error_array) > 1
-            else np.nan
+        error_array = np.asarray(
+            errors[method],
+            dtype=float
         )
 
-        rmse = np.sqrt(
-            np.mean(error_array ** 2)
+        valid_trials = len(error_array)
+
+        results[method]["valid_trials"].append(
+            valid_trials
         )
+
+        if valid_trials == 0:
+
+            bias = np.nan
+            std = np.nan
+            rmse = np.nan
+
+        else:
+
+            bias = np.mean(error_array)
+
+            std = (
+                np.std(error_array, ddof=1)
+                if valid_trials > 1
+                else np.nan
+            )
+
+            rmse = np.sqrt(
+                np.mean(error_array ** 2)
+            )
 
         results[method]["bias"].append(bias)
         results[method]["std"].append(std)
@@ -335,23 +456,24 @@ for background_rate in BACKGROUND_RATES:
 
 
 # ============================================================
-# 8. PRINT RESULTS
+# 9. PRINT RESULTS
 # ============================================================
 
 print("\n")
-print("=" * 105)
+print("=" * 125)
 print("BACKGROUND SUBTRACTION PERFORMANCE")
-print("=" * 105)
+print("=" * 125)
 
 print(
     f"{'Background':>12}"
-    f"{'Method':<40}"
+    f"{'Method':<43}"
+    f"{'Valid':>9}"
     f"{'Bias (m)':>14}"
     f"{'Std (m)':>14}"
     f"{'RMSE (m)':>14}"
 )
 
-print("-" * 105)
+print("-" * 125)
 
 for i, background_rate in enumerate(BACKGROUND_RATES):
 
@@ -359,17 +481,18 @@ for i, background_rate in enumerate(BACKGROUND_RATES):
 
         print(
             f"{background_rate:>12.3f}"
-            f"{method:<40}"
+            f"{method:<43}"
+            f"{results[method]['valid_trials'][i]:>9}"
             f"{results[method]['bias'][i]:>14.6f}"
             f"{results[method]['std'][i]:>14.6f}"
             f"{results[method]['rmse'][i]:>14.6f}"
         )
 
-    print("-" * 105)
+    print("-" * 125)
 
 
 # ============================================================
-# 9. PLOT RMSE
+# 10. PLOT RANGE RMSE
 # ============================================================
 
 plt.figure(figsize=(11, 6))
@@ -386,7 +509,7 @@ for method in methods:
 plt.xscale("log")
 plt.yscale("log")
 
-plt.xlabel("Background photon rate (photons/ns)")
+plt.xlabel("Background photon rate (photons/ns/shot)")
 plt.ylabel("Range RMSE (m)")
 
 plt.title(
@@ -399,15 +522,13 @@ plt.legend()
 plt.tight_layout()
 
 plt.savefig(
-    "results/background_subtraction_rmse.png",
+    RESULTS_DIR / "background_subtraction_rmse.png",
     dpi=300
 )
 
-plt.show()
-
 
 # ============================================================
-# 10. PLOT RANGE BIAS
+# 11. PLOT RANGE BIAS
 # ============================================================
 
 plt.figure(figsize=(11, 6))
@@ -429,7 +550,7 @@ plt.axhline(
 
 plt.xscale("log")
 
-plt.xlabel("Background photon rate (photons/ns)")
+plt.xlabel("Background photon rate (photons/ns/shot)")
 plt.ylabel("Mean range bias (m)")
 
 plt.title(
@@ -442,15 +563,13 @@ plt.legend()
 plt.tight_layout()
 
 plt.savefig(
-    "results/background_subtraction_bias.png",
+    RESULTS_DIR / "background_subtraction_bias.png",
     dpi=300
 )
 
-plt.show()
-
 
 # ============================================================
-# 11. PLOT RANGE PRECISION
+# 12. PLOT RANGE PRECISION
 # ============================================================
 
 plt.figure(figsize=(11, 6))
@@ -467,7 +586,7 @@ for method in methods:
 plt.xscale("log")
 plt.yscale("log")
 
-plt.xlabel("Background photon rate (photons/ns)")
+plt.xlabel("Background photon rate (photons/ns/shot)")
 plt.ylabel("Range standard deviation (m)")
 
 plt.title(
@@ -480,15 +599,20 @@ plt.legend()
 plt.tight_layout()
 
 plt.savefig(
-    "results/background_subtraction_precision.png",
+    RESULTS_DIR / "background_subtraction_precision.png",
     dpi=300
 )
 
+
+# ============================================================
+# 13. DISPLAY ALL FIGURES
+# ============================================================
+
+print("\nPlots saved successfully:")
+print(RESULTS_DIR / "background_subtraction_rmse.png")
+print(RESULTS_DIR / "background_subtraction_bias.png")
+print(RESULTS_DIR / "background_subtraction_precision.png")
+
 plt.show()
 
-
 print("\nExperiment completed successfully.")
-print("Generated:")
-print("1. background_subtraction_rmse.png")
-print("2. background_subtraction_bias.png")
-print("3. background_subtraction_precision.png")

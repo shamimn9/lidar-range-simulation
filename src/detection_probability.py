@@ -1,194 +1,642 @@
 
+"""
+LiDAR Photon-Counting Simulation
+--------------------------------
+Detection probability versus background photon rate.
+
+Model:
+- Poisson-distributed signal photon count
+- Gaussian photon arrival-time distribution
+- Gaussian detector timing jitter
+- Homogeneous Poisson background process
+- Histogram-based photon detection
+- Gaussian matched filtering
+- Background-only threshold calibration
+- Monte Carlo estimation of Pd, Pfa and range-valid probability
+
+Important:
+The pulse_width_ns parameter represents Gaussian standard deviation,
+not FWHM.
+
+The model assumes an ideal photon-counting detector without dead time,
+pile-up, afterpulsing or PDE losses.
+"""
+
+from pathlib import Path
+
 import numpy as np
 import matplotlib.pyplot as plt
 
-# ==========================================
-# 1. LiDAR parameters
-# ==========================================
 
-np.random.seed(42)
+# ============================================================
+# 1. PROJECT PATH
+# ============================================================
 
-c = 299792458
-true_distance = 100.0
-true_time_ns = (2 * true_distance / c) * 1e9
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-time_start = 620.0
-time_end = 710.0
-bin_width = 0.25
+RESULTS_DIR = PROJECT_ROOT / "results"
+RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 
-bins = np.arange(
-    time_start,
-    time_end + bin_width,
-    bin_width
+
+# ============================================================
+# 2. PHYSICAL AND LIDAR PARAMETERS
+# ============================================================
+
+C = 299792458.0                  # Speed of light (m/s)
+
+TRUE_DISTANCE_M = 100.0
+
+TRUE_TIME_NS = (
+    2.0 * TRUE_DISTANCE_M / C
+) * 1e9
+
+TIME_START_NS = 620.0
+TIME_END_NS = 710.0
+
+BIN_WIDTH_NS = 0.25
+
+BINS = np.arange(
+    TIME_START_NS,
+    TIME_END_NS + BIN_WIDTH_NS,
+    BIN_WIDTH_NS
 )
 
-bin_centres = (bins[:-1] + bins[1:]) / 2
+BIN_CENTRES_NS = (
+    BINS[:-1] + BINS[1:]
+) / 2.0
 
-# ==========================================
-# 2. Photon and detector parameters
-# ==========================================
 
-signal_photons = 500
-pulse_width_ns = 2.0
-detector_jitter_ns = 0.15
+# ============================================================
+# 3. SIGNAL AND DETECTOR PARAMETERS
+# ============================================================
 
-background_levels = [
+SIGNAL_PHOTONS = 500
+
+PULSE_WIDTH_NS = 2.0
+DETECTOR_JITTER_NS = 0.15
+
+# Both values are Gaussian standard deviations.
+
+EFFECTIVE_SIGMA_NS = np.sqrt(
+    PULSE_WIDTH_NS**2
+    + DETECTOR_JITTER_NS**2
+)
+
+BACKGROUND_LEVELS = [
     10, 100, 500, 1000, 2000, 5000, 10000
 ]
 
-number_of_trials = 500
-acceptable_error_ns = 0.5
+ACCEPTABLE_ERROR_NS = 0.5
 
-# Effective pulse width
-effective_sigma = np.sqrt(
-    pulse_width_ns**2 + detector_jitter_ns**2
+NUMBER_OF_TRIALS = 1000
+
+THRESHOLD_CALIBRATION_TRIALS = 5000
+FALSE_ALARM_VALIDATION_TRIALS = 1000
+
+TARGET_FALSE_ALARM_PROBABILITY = 0.01
+
+RANDOM_SEED = 42
+
+rng = np.random.default_rng(RANDOM_SEED)
+
+
+# ============================================================
+# 4. MATCHED FILTER TEMPLATE
+# ============================================================
+
+template_time_ns = np.arange(
+    -8.0,
+    8.0 + BIN_WIDTH_NS,
+    BIN_WIDTH_NS
 )
-
-# ==========================================
-# 3. Gaussian matched-filter template
-# ==========================================
-
-template_time = np.arange(-8, 8 + bin_width, bin_width)
 
 template = np.exp(
-    -0.5 * (template_time / effective_sigma)**2
+    -0.5 * (
+        template_time_ns / EFFECTIVE_SIGMA_NS
+    )**2
 )
+
+# Normalize template.
 
 template /= np.sum(template)
 
-# ==========================================
-# 4. Monte Carlo detection analysis
-# ==========================================
+
+# ============================================================
+# 5. BACKGROUND PHOTON GENERATION
+# ============================================================
+
+def generate_background_counts(background_rate):
+    """
+    Generate histogrammed background photon counts.
+
+    Parameters
+    ----------
+    background_rate : float
+        Background photon rate in photons/ns.
+
+    Returns
+    -------
+    numpy.ndarray
+        Background photon counts per time bin.
+
+    Assumption
+    ----------
+    Homogeneous Poisson background process.
+    """
+
+    expected_counts_per_bin = (
+        background_rate * BIN_WIDTH_NS
+    )
+
+    return rng.poisson(
+        expected_counts_per_bin,
+        size=len(BIN_CENTRES_NS)
+    )
+
+
+# ============================================================
+# 6. SIGNAL PHOTON GENERATION
+# ============================================================
+
+def generate_signal_counts():
+    """
+    Generate signal photons with Gaussian arrival-time
+    distribution and detector timing jitter.
+
+    Returns
+    -------
+    numpy.ndarray
+        Signal photon histogram.
+    """
+
+    number_of_signal_photons = rng.poisson(
+        SIGNAL_PHOTONS
+    )
+
+    signal_arrival_times = rng.normal(
+        loc=TRUE_TIME_NS,
+        scale=PULSE_WIDTH_NS,
+        size=number_of_signal_photons
+    )
+
+    detector_jitter = rng.normal(
+        loc=0.0,
+        scale=DETECTOR_JITTER_NS,
+        size=number_of_signal_photons
+    )
+
+    measured_arrival_times = (
+        signal_arrival_times + detector_jitter
+    )
+
+    signal_counts, _ = np.histogram(
+        measured_arrival_times,
+        bins=BINS
+    )
+
+    return signal_counts
+
+
+# ============================================================
+# 7. MATCHED FILTER
+# ============================================================
+
+def apply_matched_filter(photon_counts):
+    """
+    Apply Gaussian matched filtering to photon histogram.
+
+    Returns
+    -------
+    numpy.ndarray
+        Filtered photon signal.
+    """
+
+    return np.convolve(
+        photon_counts,
+        template,
+        mode="same"
+    )
+
+
+# ============================================================
+# 8. DETECTION THRESHOLD CALIBRATION
+# ============================================================
+
+def calculate_detection_threshold(background_rate):
+    """
+    Estimate detection threshold using background-only trials.
+
+    The threshold is based on the distribution of maximum
+    matched-filter outputs over the complete acquisition window.
+
+    This controls the false-alarm probability per acquisition
+    window, rather than per individual time bin.
+    """
+
+    maximum_noise_responses = []
+
+    for _ in range(THRESHOLD_CALIBRATION_TRIALS):
+
+        background_counts = generate_background_counts(
+            background_rate
+        )
+
+        filtered_background = apply_matched_filter(
+            background_counts
+        )
+
+        maximum_noise_responses.append(
+            np.max(filtered_background)
+        )
+
+    threshold = np.quantile(
+        maximum_noise_responses,
+        1.0 - TARGET_FALSE_ALARM_PROBABILITY,
+        method="higher"
+    )
+
+    return threshold
+
+
+# ============================================================
+# 9. FALSE-ALARM VALIDATION
+# ============================================================
+
+def validate_false_alarm_probability(
+    background_rate,
+    detection_threshold
+):
+    """
+    Independently validate the calibrated threshold
+    using background-only Monte Carlo trials.
+    """
+
+    false_alarms = 0
+
+    for _ in range(FALSE_ALARM_VALIDATION_TRIALS):
+
+        background_counts = generate_background_counts(
+            background_rate
+        )
+
+        filtered_background = apply_matched_filter(
+            background_counts
+        )
+
+        if np.max(filtered_background) > detection_threshold:
+            false_alarms += 1
+
+    return (
+        false_alarms / FALSE_ALARM_VALIDATION_TRIALS
+    )
+
+
+# ============================================================
+# 10. MONTE CARLO DETECTION ANALYSIS
+# ============================================================
 
 detection_probabilities = []
-successful_errors = []
+range_valid_probabilities = []
+false_alarm_probabilities = []
 
-for background_rate in background_levels:
+range_biases = []
+range_rmses = []
 
-    successful = 0
-    errors = []
+detection_thresholds = []
 
-    for trial in range(number_of_trials):
-
-        # Generate signal photons
-        n_signal = np.random.poisson(signal_photons)
-
-        signal_times = np.random.normal(
-            true_time_ns,
-            pulse_width_ns,
-            n_signal
-        )
-
-        signal_times += np.random.normal(
-            0,
-            detector_jitter_ns,
-            n_signal
-        )
-
-        # Generate background photons
-        expected_background = (
-            background_rate * (time_end - time_start)
-        )
-
-        n_background = np.random.poisson(
-            expected_background
-        )
-
-        background_times = np.random.uniform(
-            time_start,
-            time_end,
-            n_background
-        )
-
-        # Combine detected photons
-        detected_photons = np.concatenate([
-            signal_times,
-            background_times
-        ])
-
-        # Generate histogram
-        counts, _ = np.histogram(
-            detected_photons,
-            bins=bins
-        )
-
-        # Matched filtering
-        filtered_signal = np.convolve(
-            counts,
-            template,
-            mode="same"
-        )
-
-        # Find detected return
-        peak_index = np.argmax(filtered_signal)
-
-        detected_time_ns = bin_centres[peak_index]
-
-        time_error = detected_time_ns - true_time_ns
-
-        errors.append(time_error)
-
-        if abs(time_error) <= acceptable_error_ns:
-            successful += 1
-
-    # Detection probability
-    probability = successful / number_of_trials
-
-    detection_probabilities.append(probability)
-
-    successful_errors.append(
-        np.array(errors)
-    )
-
-# ==========================================
-# 5. Display results
-# ==========================================
-
-print("\nLiDAR DETECTION PROBABILITY")
-print("--------------------------------")
+print("\nLIDAR PHOTON-COUNTING DETECTION ANALYSIS")
+print("=" * 90)
 
 print(
-    f"{'Background/ns':<18}"
-    f"{'Detection probability':<24}"
+    f"True range: {TRUE_DISTANCE_M:.2f} m"
 )
 
-for rate, probability in zip(
-    background_levels,
-    detection_probabilities
-):
+print(
+    f"True round-trip time: {TRUE_TIME_NS:.4f} ns"
+)
 
-    print(
-        f"{rate:<18.1f}"
-        f"{probability * 100:.2f}%"
+print(
+    f"Effective timing sigma: {EFFECTIVE_SIGMA_NS:.4f} ns"
+)
+
+print(
+    f"Target false-alarm probability: "
+    f"{TARGET_FALSE_ALARM_PROBABILITY * 100:.2f}%"
+)
+
+print("=" * 90)
+
+
+for background_rate in BACKGROUND_LEVELS:
+
+    # --------------------------------------------------------
+    # A. Calibrate threshold
+    # --------------------------------------------------------
+
+    threshold = calculate_detection_threshold(
+        background_rate
     )
 
-# ==========================================
-# 6. Plot detection probability
-# ==========================================
+    detection_thresholds.append(threshold)
+
+    # --------------------------------------------------------
+    # B. Validate false-alarm probability
+    # --------------------------------------------------------
+
+    false_alarm_probability = (
+        validate_false_alarm_probability(
+            background_rate,
+            threshold
+        )
+    )
+
+    false_alarm_probabilities.append(
+        false_alarm_probability
+    )
+
+    # --------------------------------------------------------
+    # C. Signal detection trials
+    # --------------------------------------------------------
+
+    detected_count = 0
+    range_valid_count = 0
+
+    detected_range_errors = []
+
+    for _ in range(NUMBER_OF_TRIALS):
+
+        signal_counts = generate_signal_counts()
+
+        background_counts = generate_background_counts(
+            background_rate
+        )
+
+        total_counts = (
+            signal_counts + background_counts
+        )
+
+        filtered_signal = apply_matched_filter(
+            total_counts
+        )
+
+        peak_index = np.argmax(filtered_signal)
+
+        peak_value = filtered_signal[peak_index]
+
+        detected_time_ns = BIN_CENTRES_NS[peak_index]
+
+        time_error_ns = (
+            detected_time_ns - TRUE_TIME_NS
+        )
+
+        # ----------------------------------------------------
+        # D. Apply detection threshold
+        # ----------------------------------------------------
+
+        if peak_value > threshold:
+
+            detected_count += 1
+
+            detected_range_errors.append(
+                time_error_ns
+            )
+
+            # ------------------------------------------------
+            # E. Evaluate range validity
+            # ------------------------------------------------
+
+            if abs(time_error_ns) <= ACCEPTABLE_ERROR_NS:
+
+                range_valid_count += 1
+
+    # --------------------------------------------------------
+    # F. Calculate performance metrics
+    # --------------------------------------------------------
+
+    detection_probability = (
+        detected_count / NUMBER_OF_TRIALS
+    )
+
+    range_valid_probability = (
+        range_valid_count / NUMBER_OF_TRIALS
+    )
+
+    detection_probabilities.append(
+        detection_probability
+    )
+
+    range_valid_probabilities.append(
+        range_valid_probability
+    )
+
+    if detected_range_errors:
+
+        errors = np.asarray(detected_range_errors)
+
+        range_bias = np.mean(errors)
+
+        range_rmse = np.sqrt(
+            np.mean(errors**2)
+        )
+
+    else:
+
+        range_bias = np.nan
+        range_rmse = np.nan
+
+    range_biases.append(range_bias)
+    range_rmses.append(range_rmse)
+
+
+# ============================================================
+# 11. DISPLAY RESULTS
+# ============================================================
+
+print("\nRESULTS")
+print("-" * 115)
+
+print(
+    f"{'Background':>12}"
+    f"{'Threshold':>14}"
+    f"{'Pd (%)':>12}"
+    f"{'Pfa (%)':>12}"
+    f"{'Range valid (%)':>18}"
+    f"{'RMSE (ns)':>14}"
+)
+
+print("-" * 115)
+
+for i, background_rate in enumerate(BACKGROUND_LEVELS):
+
+    print(
+        f"{background_rate:>12.1f}"
+        f"{detection_thresholds[i]:>14.3f}"
+        f"{detection_probabilities[i] * 100:>12.2f}"
+        f"{false_alarm_probabilities[i] * 100:>12.2f}"
+        f"{range_valid_probabilities[i] * 100:>18.2f}"
+        f"{range_rmses[i]:>14.4f}"
+    )
+
+print("-" * 115)
+
+
+# ============================================================
+# 12. PLOT DETECTION PERFORMANCE
+# ============================================================
 
 plt.figure(figsize=(10, 6))
 
 plt.plot(
-    background_levels,
+    BACKGROUND_LEVELS,
     np.array(detection_probabilities) * 100,
     marker="o",
-    linewidth=2
+    linewidth=2,
+    label="Detection probability"
+)
+
+plt.plot(
+    BACKGROUND_LEVELS,
+    np.array(range_valid_probabilities) * 100,
+    marker="s",
+    linewidth=2,
+    linestyle="--",
+    label="Range-valid probability"
 )
 
 plt.xscale("log")
+
 plt.ylim(-5, 105)
 
-plt.xlabel("Background photon rate (photons/ns)")
-plt.ylabel("Detection probability (%)")
+plt.xlabel(
+    "Background photon rate (photons/ns)"
+)
 
-plt.title("LiDAR Detection Probability vs Background Light")
+plt.ylabel(
+    "Probability (%)"
+)
 
-plt.grid(True, which="both", alpha=0.3)
+plt.title(
+    "LiDAR Detection Probability vs Background Photon Rate"
+)
+
+plt.legend()
+
+plt.grid(
+    True,
+    which="both",
+    alpha=0.3
+)
+
 plt.tight_layout()
 
 plt.savefig(
-    "results/detection_probability.png",
-    dpi=300
+    RESULTS_DIR / "detection_probability.png",
+    dpi=300,
+    bbox_inches="tight"
 )
 
 plt.show()
+
+
+# ============================================================
+# 13. PLOT FALSE-ALARM PROBABILITY
+# ============================================================
+
+plt.figure(figsize=(10, 6))
+
+plt.plot(
+    BACKGROUND_LEVELS,
+    np.array(false_alarm_probabilities) * 100,
+    marker="o",
+    linewidth=2,
+    label="Measured false-alarm probability"
+)
+
+plt.axhline(
+    TARGET_FALSE_ALARM_PROBABILITY * 100,
+    linestyle="--",
+    label="Target false-alarm probability"
+)
+
+plt.xscale("log")
+
+plt.xlabel(
+    "Background photon rate (photons/ns)"
+)
+
+plt.ylabel(
+    "False-alarm probability (%)"
+)
+
+plt.title(
+    "False-Alarm Probability vs Background Photon Rate"
+)
+
+plt.legend()
+
+plt.grid(
+    True,
+    which="both",
+    alpha=0.3
+)
+
+plt.tight_layout()
+
+plt.savefig(
+    RESULTS_DIR / "false_alarm_probability.png",
+    dpi=300,
+    bbox_inches="tight"
+)
+
+plt.show()
+
+
+# ============================================================
+# 14. PLOT RANGE ACCURACY
+# ============================================================
+
+plt.figure(figsize=(10, 6))
+
+plt.plot(
+    BACKGROUND_LEVELS,
+    range_rmses,
+    marker="o",
+    linewidth=2,
+    label="Range estimation RMSE"
+)
+
+plt.xlabel(
+    "Background photon rate (photons/ns)"
+)
+
+plt.ylabel(
+    "Range timing RMSE (ns)"
+)
+
+plt.title(
+    "Range Estimation Accuracy vs Background Photon Rate"
+)
+
+plt.xscale("log")
+
+plt.legend()
+
+plt.grid(
+    True,
+    which="both",
+    alpha=0.3
+)
+
+plt.tight_layout()
+
+plt.savefig(
+    RESULTS_DIR / "detection_range_rmse.png",
+    dpi=300,
+    bbox_inches="tight"
+)
+
+plt.show()
+
+print("\nSimulation completed successfully.")
+
+print(f"Results saved in: {RESULTS_DIR}")
